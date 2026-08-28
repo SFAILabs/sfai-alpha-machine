@@ -1,0 +1,73 @@
+# cubic-autofix.yml — Auto-fix Cubic review feedback via GitHub Actions
+#
+# Copy this file to .github/workflows/cubic-autofix.yml in your customer repo.
+# This replaces the need for local tmux/cron to watch for Cubic reviews.
+#
+# Prerequisites:
+#   - ANTHROPIC_API_KEY in GitHub Secrets
+#   - LINEAR_API_KEY in GitHub Secrets (optional, for status updates)
+#   - Claude Code installed in the workflow
+
+name: Cubic Autofix
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  autofix:
+    # Only run when Cubic requests changes on feature branches
+    if: >
+      github.event.review.user.login == 'cubic-dev-ai[bot]' &&
+      github.event.review.state == 'changes_requested' &&
+      startsWith(github.event.pull_request.head.ref, 'feat/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Extract Linear issue ID from PR
+        id: linear
+        run: |
+          # Try to extract Linear issue ID from PR body or branch name
+          BRANCH="${{ github.event.pull_request.head.ref }}"
+          # Branch pattern: feat/<milestone>/<issue-id>
+          ISSUE_SLUG=$(echo "$BRANCH" | sed 's|feat/[^/]*/||')
+          echo "issue_slug=$ISSUE_SLUG" >> "$GITHUB_OUTPUT"
+
+      - name: Run autofix
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+        run: |
+          .claude/scripts/pipeline/fix-cubic-feedback.sh \
+            ${{ github.event.pull_request.number }}
+
+      - name: Comment on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: ${{ github.event.pull_request.number }},
+              body: 'Pipeline: Cubic autofix failed in CI. Check the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.'
+            });

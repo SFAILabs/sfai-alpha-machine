@@ -1,0 +1,135 @@
+/**
+ * Sentry → agent relay (docs/sentry-autofix-pipeline.md).
+ *
+ * The route is the trust boundary of the autofix pipeline: everything past it
+ * can start a coding-agent run against the repo. These tests pin the gates —
+ * HMAC signature required, only event_alert webhooks accepted, only strictly
+ * numeric issue ids dispatched (the id flows into workflow branch names), and
+ * a dedupe skip when a fix branch for the issue already exists.
+ */
+import { createHmac } from "node:crypto";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("next/server", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("next/server")>();
+  return {
+    ...mod,
+    // Run after() callbacks inline so dispatch effects are awaitable in tests.
+    after: (cb: () => Promise<void>) => cb(),
+  };
+});
+
+import { POST } from "../route";
+
+const SECRET = "test-webhook-secret";
+
+function sign(body: string, secret = SECRET) {
+  return createHmac("sha256", secret).update(body).digest("hex");
+}
+
+function makeRequest(
+  body: string,
+  { signature, resource = "event_alert" }: { signature?: string; resource?: string } = {},
+) {
+  return new Request("{{RELAY_URL}}", {
+    method: "POST",
+    headers: {
+      "sentry-hook-signature": signature ?? sign(body),
+      "sentry-hook-resource": resource,
+    },
+    body,
+    // Route handlers receive NextRequest; plain Request carries everything we use.
+  }) as never;
+}
+
+function alertBody(issueId: unknown) {
+  return JSON.stringify({
+    data: {
+      event: {
+        issue_id: issueId,
+        title: "Error: boom",
+        web_url: "https://{{SENTRY_ORG}}.sentry.io/issues/123/events/abc/",
+        environment: "production",
+      },
+      triggered_rule: "Production: new or regressed issue",
+    },
+  });
+}
+
+const fetchMock = vi.fn();
+
+beforeEach(() => {
+  vi.stubGlobal("fetch", fetchMock);
+  fetchMock.mockReset();
+  process.env.SENTRY_WEBHOOK_CLIENT_SECRET = SECRET;
+  process.env.GITHUB_DISPATCH_TOKEN = "gh-token";
+});
+
+describe("POST /api/webhooks/sentry-alert", () => {
+  it("503s when the relay env is not configured", async () => {
+    delete process.env.SENTRY_WEBHOOK_CLIENT_SECRET;
+    const res = await POST(makeRequest(alertBody(123)));
+    expect(res.status).toBe(503);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("401s on a bad signature without dispatching", async () => {
+    const body = alertBody(123);
+    const res = await POST(makeRequest(body, { signature: sign(body, "wrong-secret") }));
+    expect(res.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("ignores non-alert webhook resources", async () => {
+    const body = alertBody(123);
+    const res = await POST(makeRequest(body, { resource: "issue" }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ skipped: "not an issue alert" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-numeric issue ids", async () => {
+    const res = await POST(makeRequest(alertBody("123; rm -rf /")));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ skipped: "no numeric issue id" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("dispatches a repository_dispatch for a valid alert", async () => {
+    fetchMock
+      // matching-refs lookup: no existing fix branch
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => [] })
+      // dispatch call
+      .mockResolvedValueOnce({ ok: true, status: 204 });
+
+    const res = await POST(makeRequest(alertBody(4567)));
+    expect(res.status).toBe(202);
+
+    // after() runs its callback without POST awaiting it; flush it.
+    await vi.waitFor(() =>
+      expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/dispatches"))).toBe(true),
+    );
+    const dispatchCall = fetchMock.mock.calls.find(([url]) =>
+      String(url).endsWith("/dispatches"),
+    );
+    const sent = JSON.parse(dispatchCall![1].body);
+    expect(sent.event_type).toBe("sentry-alert");
+    expect(sent.client_payload.issue_id).toBe("4567");
+    expect(sent.client_payload.environment).toBe("production");
+  });
+
+  it("skips dispatch when a fix branch for the issue already exists", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => [{ ref: "refs/heads/fix/sentry-4567-null-deref" }],
+    });
+
+    const res = await POST(makeRequest(alertBody(4567)));
+    expect(res.status).toBe(202);
+    // Flush the after() callback, then confirm only the refs lookup ran.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/git/matching-refs/heads/fix/sentry-4567-");
+  });
+});

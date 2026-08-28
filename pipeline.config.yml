@@ -1,0 +1,73 @@
+# Pipeline Configuration — Yacht Masters Hub
+# This file is customer-specific. Each customer repo has its own copy.
+
+customer: yacht-masters-hub
+base_branch: sfai                # milestone branches fork from here, PRs target here
+
+linear:
+  # IDs are resolved at runtime via linear-api.sh init
+  # These are the human-readable lookup values:
+  team: SFAI
+  project: yachtmasters
+  assignee: dj
+  priority: 2              # 1=urgent, 2=high, 3=medium, 4=low
+  default_status: Todo
+  active_milestone: "Release #1 — End Feb"
+
+  # Resolved IDs (populated by `linear-api.sh init`):
+  team_id: ""
+  project_id: ""
+  assignee_id: ""
+  state_ids:
+    todo: ""
+    in_progress: ""
+    in_review: ""
+    done: ""
+    blocked: ""
+
+milestones:
+  - slug: chatgpt-ui-ux-alignment
+    branch: milestone/chatgpt-ui-ux-alignment
+    release: "Release #1 — End Feb"
+    status: pending
+  - slug: ai-chat-refactor
+    branch: milestone/ai-chat-refactor
+    release: "Release #1 — End Feb"
+    status: pending
+  - slug: core-workflow-execution
+    branch: milestone/core-workflow-execution
+    release: "Release #1 — End Feb"
+    status: pending
+  - slug: guided-data-gap-resolution
+    branch: milestone/guided-data-gap-resolution
+    release: "Release #2 — Early March"
+    status: pending
+  - slug: preventive-maintenance
+    branch: milestone/preventive-maintenance
+    release: "Release #3 — Late March"
+    status: pending
+  - slug: manual-aware-reasoning
+    branch: milestone/manual-aware-reasoning
+    release: "Release #3 — Late March"
+    status: pending
+
+cron:
+  schedule: "0 9-17/2 * * 1-5"   # Every 2hrs, business hours, weekdays
+  timeout_minutes: 30
+  max_cubic_retries: 3
+
+# Post-implementation lint validation
+# Requires conventions.md to exist in .claude/ for prompt injection
+validation:
+  lint_command: "pnpm lint && pnpm tsc --noEmit"
+  auto_fix: true               # Give Claude one chance to fix lint errors
+
+# E2E testing integration
+# Requires: 1) Install plugin from https://github.com/SFAILabs/ai-e2e-testing
+#            2) Run /e2e-setup in Claude Code to scaffold the testing agent
+e2e:
+  enabled: false                # Set to true after running /e2e-setup
+  dev_command: "pnpm dev"       # Command to start local dev server
+  health_url: "http://localhost:3000"  # URL to check if server is ready
+  timeout_minutes: 10
+  on_failure: "fix_and_retry"   # fix_and_retry | block | skip

@@ -1,0 +1,142 @@
+# e2e-on-approve.yml — Run E2E tests when a PR is approved
+#
+# Copy this file to .github/workflows/e2e-on-approve.yml in your customer repo.
+# Runs the AI E2E testing agent against the Vercel preview URL after PR approval.
+#
+# Prerequisites:
+#   - ANTHROPIC_API_KEY in GitHub Secrets
+#   - ai-e2e-testing plugin installed (https://github.com/SFAILabs/ai-e2e-testing)
+#   - E2E testing agent set up in the repo (run /e2e-setup after installing the plugin)
+#   - Linear secrets (optional, for bug filing)
+
+name: E2E on Approve
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  e2e-test:
+    # Only run when PR is approved on milestone branches
+    if: >
+      github.event.review.state == 'approved' &&
+      startsWith(github.event.pull_request.base.ref, 'milestone/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install chromium
+
+      - name: Wait for Vercel preview
+        id: vercel
+        run: |
+          # Wait for Vercel deployment to be ready
+          PR_NUMBER=${{ github.event.pull_request.number }}
+          MAX_WAIT=300
+          WAITED=0
+
+          while [ "$WAITED" -lt "$MAX_WAIT" ]; do
+            DEPLOYMENTS=$(gh api "repos/${{ github.repository }}/deployments" \
+              --jq "[.[] | select(.environment == \"Preview\" and .ref == \"${{ github.event.pull_request.head.ref }}\")] | first | .statuses_url" \
+              2>/dev/null || echo "")
+
+            if [ -n "$DEPLOYMENTS" ]; then
+              STATUS=$(gh api "$DEPLOYMENTS" --jq '.[0].state' 2>/dev/null || echo "")
+              if [ "$STATUS" = "success" ]; then
+                PREVIEW_URL=$(gh api "$DEPLOYMENTS" --jq '.[0].target_url // .[0].environment_url' 2>/dev/null || echo "")
+                if [ -n "$PREVIEW_URL" ]; then
+                  echo "preview_url=$PREVIEW_URL" >> "$GITHUB_OUTPUT"
+                  break
+                fi
+              fi
+            fi
+
+            sleep 10
+            WAITED=$((WAITED + 10))
+          done
+
+          if [ "$WAITED" -ge "$MAX_WAIT" ]; then
+            echo "Vercel preview not ready after ${MAX_WAIT}s — skipping e2e"
+            echo "preview_url=" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Run E2E tests
+        if: steps.vercel.outputs.preview_url != ''
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          BASE_URL: ${{ steps.vercel.outputs.preview_url }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINEAR_TEAM_ID: ${{ secrets.LINEAR_TEAM_ID }}
+          TEST_USER_EMAIL: ${{ secrets.TEST_USER_EMAIL }}
+          TEST_USER_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+        run: npm run test:agent -- --mode=workflow
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-results-${{ github.event.pull_request.number }}
+          path: test-results/
+          retention-days: 14
+
+      - name: Comment results on PR
+        if: always() && steps.vercel.outputs.preview_url != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const glob = require('glob');
+
+            // Find the latest report
+            const reports = fs.readdirSync('test-results/reports/').filter(f => f.endsWith('.json')).sort().reverse();
+            if (reports.length === 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: ${{ github.event.pull_request.number }},
+                body: '🧪 E2E tests completed but no report was generated.'
+              });
+              return;
+            }
+
+            const report = JSON.parse(fs.readFileSync(`test-results/reports/${reports[0]}`));
+            const bugs = report.totalBugsFound || 0;
+            const emoji = bugs === 0 ? '✅' : '⚠️';
+
+            let body = `${emoji} **E2E Test Results**\n\n`;
+            body += `- Bugs found: **${bugs}**\n`;
+
+            if (report.bugUrls && report.bugUrls.length > 0) {
+              body += `- Bug tickets:\n`;
+              report.bugUrls.forEach(url => { body += `  - ${url}\n`; });
+            }
+
+            body += `\n[View full results](/${{ github.repository }}/actions/runs/${{ github.run_id }})`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: ${{ github.event.pull_request.number }},
+              body
+            });

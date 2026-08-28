@@ -1,0 +1,44 @@
+# Project Conventions
+
+> Copy this file to `.claude/conventions.md` in your customer repo and customize it.
+> It will be injected into Claude's task prompt during ticket implementation and Cubic autofix.
+
+## Naming
+
+- Components: PascalCase (e.g., `BookingCard`, not `booking-card` or `bookingCard`)
+- Component files: PascalCase matching the component name (e.g., `BookingCard.tsx`)
+- Utility files: kebab-case (e.g., `format-date.ts`)
+- Hooks: camelCase with `use` prefix (e.g., `useBookings.ts`)
+- Database columns: snake_case (e.g., `created_at`, `user_id`)
+- API routes: kebab-case (e.g., `/api/group-sessions`)
+- Environment variables: SCREAMING_SNAKE_CASE (e.g., `DATABASE_URL`)
+- TypeScript types/interfaces: PascalCase (e.g., `BookingStatus`)
+- Constants: SCREAMING_SNAKE_CASE for true constants, camelCase for config objects
+
+## File Structure
+
+- API routes: `app/api/<resource>/route.ts`
+- Page components: `app/<route>/page.tsx`
+- Shared components: `components/<feature>/<ComponentName>.tsx`
+- Shared hooks: `hooks/<useHookName>.ts`
+- Utility functions: `lib/<module>.ts`
+- Types: `types/<domain>.ts`
+- Server actions: `app/_actions/<domain>.ts`
+
+## Patterns
+
+- Use server actions for mutations, API routes only for webhooks and external integrations
+- Use `cn()` from `lib/utils` for className merging (never string concatenation)
+- All database queries through the ORM — never raw SQL
+- Use `@/` path alias for all imports (never relative paths like `../../`)
+- Group imports: (1) external packages, (2) `@/` internal imports, (3) relative imports (if any)
+- Error handling: let errors propagate — do NOT add try/catch unless the ticket specifies recovery behavior
+
+## Do NOT
+
+- Do not use `any` type — use `unknown` and narrow, or define a proper type
+- Do not create barrel files (`index.ts` that re-exports)
+- Do not add `console.log` — use the project's structured logger if one exists
+- Do not create new utility files for one-off helpers — inline them
+- Do not add comments that restate the code — only comment non-obvious "why"
+- Do not install new dependencies without checking if an existing one covers the use case

@@ -1,0 +1,45 @@
+# Autofix pipeline: "verify & promote" handoff (docs/sentry-autofix-pipeline.md).
+# When an AGENT PR (fix/sentry-* head branch) merges into {{INTEGRATION_BRANCH}}, ping Slack
+# so a human verifies on {{INTEGRATION_BRANCH}} and promotes to {{PRODUCTION_BRANCH}}. Deliberately scoped to
+# autofix merges only — regular development merges stay out of the channel.
+# Skips silently when the secret isn't set.
+#
+# Required repo secret (optional feature):
+#   SLACK_WEBHOOK_URL — Slack incoming-webhook URL for the target channel
+name: Notify integration merge
+
+on:
+  pull_request:
+    types: [closed]
+
+jobs:
+  notify:
+    if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == '{{INTEGRATION_BRANCH}}' && startsWith(github.event.pull_request.head.ref, 'fix/sentry-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Slack ping
+        env:
+          WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TITLE: ${{ github.event.pull_request.title }}
+          URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "SLACK_WEBHOOK_URL not set; skipping."
+            exit 0
+          fi
+          # Agent PR titles carry the ticket key (e.g. "[ABC-123]") — turn it
+          # into a link so the ticket is one click from the merge notice.
+          payload=$(python3 - <<'EOF'
+          import json, os, re
+          title = os.environ["TITLE"]
+          lines = [f"✅ Merged to {{INTEGRATION_BRANCH}}: {title}", os.environ["URL"]]
+          m = re.search(r"\b([A-Z]{2,}-\d+)\b", title)
+          if m:
+              lines.append(f"Ticket: {{TICKET_URL_PREFIX}}{m.group(1)}")
+          lines.append("{{SLACK_VERIFY_LINE}}")
+          print(json.dumps({"text": "\n".join(lines)}))
+          EOF
+          )
+          curl -sS --fail -X POST -H "Content-Type: application/json" \
+            -d "$payload" "$WEBHOOK" -o /dev/null -w "slack: %{http_code}\n"

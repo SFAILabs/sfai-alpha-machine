@@ -1,0 +1,75 @@
+# Sentry Autofix Pipeline — {{PROJECT_NAME}}
+
+The automated bug-fix loop: production error → investigation → fix PR → review →
+merge to `{{INTEGRATION_BRANCH}}` → human verifies and promotes. Rendered from the
+`sentry-autofix-pipeline` skill (SFAI-Labs/sfai-claude-shared); the reference
+implementation was built and drill-verified on iUSCAN, 2026-08-24.
+
+## The flow
+
+```
+prod error
+  → Sentry: group + Seer scan (fixability score)
+  → alert rule (environment:production, first-seen/regression)
+      ├─→ Linear issue auto-created (if wired)
+      └─→ internal-integration webhook
+            → relay (verify signature, dedupe on issue_id)
+            → GitHub repository_dispatch
+            → claude-code-action ({{MODEL}})
+            → PR against {{INTEGRATION_BRANCH}}  (fix/sentry-<issue-id>-<slug>)
+  → CI + {{REVIEW_BOT_NAME}} review
+  → agent triages review findings (max 3 rounds / 2h, else Slack escalation)
+  → auto-merge to {{INTEGRATION_BRANCH}} when all checks pass{{AUTO_MERGE_NOTE}}
+  → Slack ping ({{SLACK_CHANNEL}}) — "merged, verify & promote"
+  → HUMAN: verify on {{INTEGRATION_APP_URL}}, promote to {{PRODUCTION_BRANCH}}   ← only manual step
+```
+
+Every stage is observable: bug + root cause in Sentry, ticket status in Linear,
+diagnosis + diff + agent transcript in the PR, findings in the review, ready-to-verify
+in Slack ({{SLACK_CHANNEL}}), pipeline failures as red Actions runs.
+
+## Architecture decision
+
+**Seer triages, Claude fixes.** Sentry Seer auto-scans every issue and scores
+fixability — that score gates what the agent chases. The fix itself is made by
+`anthropics/claude-code-action` (not Seer's own PR machinery) because it can
+follow house rules: base branch, migration policy, PR conventions, test-first.
+Full decision record + rejected alternatives: `references/architecture.md` in
+the skill.
+
+## Safety rails (non-negotiable — see the skill's references/security-model.md)
+
+- **Prompt injection**: stack traces carry attacker-controlled strings. Sentry
+  context is pre-fetched by workflow bash — the agent holds no Sentry token and
+  no curl; the merge decision is deterministic workflow code, never the agent;
+  the agent cannot merge its own PR.
+- **Production is out of reach**: agent PRs target `{{INTEGRATION_BRANCH}}` only; no
+  migration files, no CI workflows, no production config; edits scoped to
+  `{{APP_PATH_GLOB}}`; promotion to `{{PRODUCTION_BRANCH}}` stays human.
+- **Rate/cost caps**: alerts fire only on first-seen/regressed issues in
+  `environment:production`; the relay dedupes per issue; one workflow
+  concurrency slot per issue; `--max-turns` caps runaway sessions.
+
+## Wiring reference
+
+| Piece | Where |
+|---|---|
+| Relay endpoint | `{{RELAY_URL}}` |
+| Workflows | `.github/workflows/sentry-autofix.yml`, `sentry-autofix-review-response.yml`, `notify-integration-merge.yml` |
+| Repo secrets | `ANTHROPIC_API_KEY`, `AUTOFIX_GH_TOKEN` (fine-grained PAT), `SENTRY_API_TOKEN` (personal token, Issue & Event scope), `SLACK_WEBHOOK_URL` |
+| Hosting env | `SENTRY_WEBHOOK_CLIENT_SECRET`, `GITHUB_DISPATCH_TOKEN`, the DSN var (`NEXT_PUBLIC_SENTRY_DSN` or platform equivalent; + `SENTRY_ORG`/`SENTRY_PROJECT`/`SENTRY_AUTH_TOKEN` at build time) |
+| Sentry | org `{{SENTRY_ORG}}`, project `{{SENTRY_PROJECT}}`, alert rule "{{ALERT_RULE_NAME}}", internal integration "{{INTERNAL_INTEGRATION_NAME}}" |
+| Slack | {{SLACK_CHANNEL}} via incoming webhook |
+
+## Onboarding status
+
+- [ ] Gate 1 — SDK instrumented; test error confirmed in Sentry
+- [ ] Gate 2 — deploy live on the integration environment; SDK initialized with
+      DSN and the correct environment tag
+- [ ] Gate 3 — relay answers 401 to unsigned POST (not 307/503)
+- [ ] Gate 4 — signed webhook → 202 → repository_dispatch run appears
+- [ ] Gate 5 — planted-bug drill: full pass end to end, drill code removed
+- [ ] Production alert rule armed (fires on the first real production error —
+      deliberately never drill-tested; test errors in production are forbidden)
+- [ ] Calibration: auto-merge {{AUTO_MERGE_STATE}}{{AUTO_MERGE_FLIP_LINE}}
+- [ ] Hardening: branch protection on `{{INTEGRATION_BRANCH}}` (needs paid GitHub plan on private repos)
